@@ -125,8 +125,8 @@
         "click>=8.2.1",
         "rich>=13.0"
       ],
-      "version": "1.0.1",
-      "hash": "sha256:2217de571576d1fdfbedfcc3daa2862874347aa3e9acfa926ca5943a58158a5c"
+      "version": "1.0.2",
+      "hash": "sha256:6490f77108fe1905d5274d4fe18ba227b239a209dd75193059130b7a71e2c4c3"
     },
     "dl": {
       "description": "Resumable download with checksum verification.",

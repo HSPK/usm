@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import shlex
+import subprocess
+
 import pytest
 
 import disk
@@ -189,6 +193,43 @@ class TestDefaultMountpoint:
 
 
 class TestGuards:
+    def test_root_retry_preserves_environment_and_arguments(self, monkeypatch):
+        monkeypatch.setattr(disk, "_needs_root", lambda: True)
+        python = "/home/user/tool env/bin/python"
+        script = "/home/user/script cache/disk.py"
+        args = ["format", "sdz", "--label", "data'; echo unsafe", "--force"]
+        monkeypatch.setattr(disk.sys, "executable", python)
+        monkeypatch.setattr(disk, "__file__", script)
+        monkeypatch.setattr(disk.sys, "argv", [script, *args])
+
+        with pytest.raises(disk.click.ClickException) as exc:
+            disk._require_root("format")
+
+        command = shlex.split(str(exc.value).split("try: ", 1)[1])
+        assert command == ["sudo", "--", python, script, *args]
+
+    def test_root_retry_runs_without_usm_on_path(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(disk, "_needs_root", lambda: True)
+        monkeypatch.setattr(disk.sys, "argv", [disk.__file__, "format", "--help"])
+
+        with pytest.raises(disk.click.ClickException) as exc:
+            disk._require_root("format")
+
+        command = shlex.split(str(exc.value).split("try: ", 1)[1])
+        # Skip sudo itself: verify the retry target without elevating privileges.
+        result = subprocess.run(
+            command[2:],
+            env={**os.environ, "PATH": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Create a filesystem" in result.stdout
+
+    def test_root_needs_no_retry(self, monkeypatch):
+        monkeypatch.setattr(disk, "_needs_root", lambda: False)
+        disk._require_root("format")
+
     def test_protected_mounts_root(self):
         disk_dev = mkdev(
             name="sda",

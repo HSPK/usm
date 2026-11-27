@@ -50,6 +50,12 @@ going from a blank disk to a ready, mounted filesystem.
 
 ## Safety
 
+If root is required, the error prints an exact `sudo` retry command using
+absolute paths to the current Python interpreter and disk script, preserving
+all arguments. Use that command rather than `sudo usm ...`: sudo's restricted
+PATH may not include a user-installed `usm`. This also reuses the prepared
+Python environment without requiring a separate root installation.
+
 The destructive commands (`partition`, `format`, `wipe`, `setup`) need root and
 prompt for confirmation (skip with `-y`). They **refuse** any device that backs
 `/`, `/boot`, `/usr`, `/var`, or swap, and any device that is currently mounted

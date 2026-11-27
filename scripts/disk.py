@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -106,10 +107,18 @@ def _needs_root() -> bool:
 
 
 def _require_root(action: str) -> None:
+    """Require root and show a retry independent of sudo's PATH."""
     if _needs_root():
-        raise click.ClickException(
-            f"'{action}' needs root — try: sudo usm disk {action} ..."
+        command = shlex.join(
+            [
+                "sudo",
+                "--",
+                os.path.abspath(sys.executable),
+                os.path.abspath(__file__),
+                *sys.argv[1:],
+            ]
         )
+        raise click.ClickException(f"'{action}' needs root — try: {command}")
 
 
 def _must_run(argv: list[str], *, timeout: int | None = 60) -> str:
