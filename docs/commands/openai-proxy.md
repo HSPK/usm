@@ -57,7 +57,7 @@ It handles:
 - **Rate-limit metadata**: successful and error HTTP responses preserve safe
   upstream headers, including `Retry-After`, `x-ratelimit-*`,
   `x-apim-remaining-*`, and `x-trapi-preconfig-ratelimit-remaining`.
-  Explicit 429 responses are retried twice by default, for at most 30 seconds
+  Explicit 429 responses are retried five times by default, for at most 120 seconds
   total; the final response still preserves the upstream body and headers.
 
 ## Three dialects, one upstream
@@ -203,10 +203,10 @@ Delay selection, in priority order:
 2. `x-ms-retry-after-ms`
 3. `x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens`
 4. `retry after N seconds` in the response body
-5. bounded exponential fallback (1s, then 2s)
+5. bounded exponential fallback (1s, 2s, 4s, 8s, 8s with the default retry count)
 
 A small jitter is added. If the requested delay would exceed the remaining
-30-second budget, the 429 is returned immediately. SSE requests may retry only
+120-second cumulative wait budget, the 429 is returned immediately. SSE requests may retry only
 before the first response event; Realtime WebSockets retry only the upstream
 handshake. Set `--retry-429 0` to disable retries.
 
@@ -347,39 +347,61 @@ The proxy also supports standard multipart SDK calls such as
 | `--responses-mode` | `auto` | `auto` uses native Responses when `/models` advertises support and translates otherwise; `translate` and `passthrough` force either route. |
 | `--anthropic-mode` | `translate` | `translate` emulates `/v1/messages` (+ `count_tokens`, `/anthropic/v1/models`) over chat completions; `passthrough` forwards them unchanged. |
 | `--token-limit-field` | `auto` | Pin the output-token cap to `max_tokens` or `max_completion_tokens` instead of auto-detecting. |
-| `--retry-429` | `2` | Additional attempts after an upstream 429; `0` disables automatic retry. |
-| `--retry-max-wait` | `30` | Maximum cumulative seconds spent waiting for 429 retries. |
-| `--log-tz` | `8` | UTC offset in hours for access-log timestamps. |
+| `--retry-429` | `5` | Additional attempts after an upstream 429; `0` disables automatic retry. |
+| `--retry-max-wait` | `120` | Maximum cumulative seconds spent waiting for 429 retries. |
+| `--log-level` | `info` | Minimum severity for proxy and uvicorn logs (`debug`, `info`, `warning`, `error`). |
+| `--log-tz` | `8` | UTC offset in hours for all log timestamps. |
 | `--access-log` / `--no-access-log` | on | One log line per request. |
 
 `--help` for the full list (timeouts, default deployment, etc.).
 
-## The access log
+## Logs
 
-One line per request, on stderr, timestamped in **UTC+8** by default:
+All runtime logs use Loguru on stderr, timestamped in **UTC+8** by default.
+Interactive terminals get colored timestamps and severity levels; redirected
+output stays plain text. Startup, uvicorn, access, retries and errors share
+one format. `--log-level` sets the minimum severity.
+
+Successful requests log at INFO, HTTP 4xx at WARNING, and HTTP 5xx or
+exceptions at ERROR. Each 429 retry includes the attempt, delay (including
+jitter), cumulative wait and upstream error summary. Recovery, exhausted
+retries and insufficient wait budget are logged explicitly. The default is
+five **additional** attempts (up to six requests), with at most 120 seconds
+spent sleeping; upstream request time is not included in that budget.
+
+Example (access and retry lines):
 
 ```
-2026-08-16 22:51:19 +0800 127.0.0.1:38388 POST /v1/chat/completions model=gpt-4o status=200 1188ms
+2026-12-10 22:51:19 +0800 | WARNING  | POST /v1/chat/completions | gpt-4o | HTTP 429 | retry 1/5 in 10.2s | waited=0/120s | Rate limit exceeded
+2026-12-10 22:51:30 +0800 | INFO     | POST /v1/chat/completions | gpt-4o | Recovered from HTTP 429 | retries=1 waited=10.2s status=200
+2026-12-10 22:51:30 +0800 | INFO     | access | gpt-4o | 127.0.0.1:38388 POST /v1/chat/completions status=200 11188ms
 ```
 
-The fields are the peer address and port, the method and path, the model,
-the upstream status, and how long the whole exchange took. The model is read
-from the request body (or the query string, for the endpoints that put it
-there), falling back to `--deployment`; requests that name no model — like
-`/health` — log `model=-`.
+The model has its own column; the access message contains the peer address and
+port, method and path, upstream status, and total duration. The model comes
+from the parsed routing metadata (JSON, multipart or form data), query string,
+or configured deployment. Large request bodies and models after file uploads
+are supported without extra body buffering. Video retrieval also uses the
+model remembered at creation. Requests without a model, such as `/health`,
+omit the model column.
 
 The timestamp uses a fixed offset rather than the host's zone, because these
 proxies usually run on machines set to UTC while the person reading the log
 is not. `--log-tz -5` or `--log-tz 5.5` for anywhere else, `--log-tz 0` for
 UTC.
 
-Only the model is taken from the body. Prompts, API keys in the query string
-and `Authorization` headers are never logged. The source address is the
+Only the model is taken from the request body; request payloads, query strings
+and authorization headers are not dumped. Failed responses include a bounded
+error summary; control characters are removed and common credential patterns
+are redacted. Exception traces omit local-variable values. The source address is the
 socket peer, not `X-Forwarded-For`: a header the client controls would make
 the log forgeable.
 
 uvicorn's own access log is switched off, so this replaces it rather than
-doubling it. `--no-access-log` turns the whole thing off.
+doubling it. `--no-access-log` suppresses ordinary access lines; retries and
+errors remain visible at the configured log level. SSE transport failures and
+translated error events, token failures, and WebSocket handshake/relay errors
+also produce diagnostics.
 
 ## Why it exists
 

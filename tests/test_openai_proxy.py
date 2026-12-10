@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import socket
 import socketserver
 import threading
@@ -484,8 +485,9 @@ def _build_for(
     anthropic_mode: str = "translate",
     token_field: str | None = None,
     retry_429: int = 0,
-    retry_max_wait: float = 30.0,
+    retry_max_wait: float = 120.0,
     retry_sleep=None,
+    log_stream=None,
 ) -> tuple[object, dict]:
     """Return (app, cfg) wired against *upstream_url*."""
     cfg = {
@@ -509,6 +511,7 @@ def _build_for(
             token_provider=_fake_token,
             retry_sleep=retry_sleep,
             retry_random=lambda: 0.0,
+            log_stream=log_stream,
         ),
         cfg,
     )
@@ -1003,7 +1006,7 @@ class TestEndToEnd:
         assert r.status_code == 200
         assert captured[-1]["path"] == "/openai/v1/images/edits"
 
-    async def test_video_lifecycle_remembers_model(self, client, upstream):
+    async def test_video_lifecycle_remembers_model(self, client, upstream, capsys):
         _, captured, responses = upstream
         responses["/openai/v1/videos"] = _json_reply(
             {"id": "video_1", "object": "video", "model": "sora-2"}
@@ -1021,6 +1024,9 @@ class TestEndToEnd:
         assert retrieved.status_code == 200
         assert captured[-2]["path"] == "/openai/v1/videos"
         assert captured[-1]["path"] == "/openai/v1/videos/video_1?model=sora-2"
+        output = capsys.readouterr().err
+        assert output.count("| access | sora-2 |") == 2
+        assert "GET /v1/videos/video_1" in output
 
     async def test_video_query_model_works_without_cache(self, client, upstream):
         _, captured, responses = upstream
@@ -2148,6 +2154,74 @@ CHAT_OK = {
 
 
 class TestRateLimitRetry:
+    @pytest.mark.parametrize(
+        "failures,delay,expected_sleeps,status,summary",
+        [
+            (5, 24, [24] * 5, 200, "Recovered from HTTP 429"),
+            (6, 24, [24] * 5, 429, "retries exhausted (5/5)"),
+            (6, 50, [50] * 2, 429, "wait budget exceeded"),
+        ],
+    )
+    async def test_defaults_and_retry_diagnostics_without_access_log(
+        self, failures, delay, expected_sleeps, status, summary
+    ):
+        _, cfg = _build_for("http://upstream")
+        cfg.pop("retry_429")
+        cfg.pop("retry_max_wait")
+        cfg["access_log"] = False
+        stream = io.StringIO()
+        sleeps = []
+        calls = []
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+
+        async def handler(request):
+            calls.append(request)
+            if len(calls) <= failures:
+                return httpx.Response(
+                    429,
+                    stream=httpx.ByteStream(
+                        b'{"error":{"message":"Please retry later"}}'
+                    ),
+                    headers={"Retry-After": str(delay)},
+                )
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"data":[]}'))
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as upstream:
+            app = build_app(
+                cfg,
+                client=upstream,
+                token_provider=_fake_token,
+                retry_sleep=fake_sleep,
+                retry_random=lambda: 0,
+                log_stream=stream,
+            )
+            async with (
+                LifespanManager(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app), base_url="http://test"
+                ) as client,
+            ):
+                response = await client.post(
+                    "/v1/embeddings", json={"model": "embed", "input": "private prompt"}
+                )
+        assert response.status_code == status
+        assert sleeps == expected_sleeps
+        assert len(calls) == len(expected_sleeps) + 1
+        output = stream.getvalue()
+        assert "WARNING" in output and "retry 1/5" in output
+        assert "waited=0/120s" in output
+        assert "POST /v1/embeddings | embed |" in output
+        assert "Please retry later" in output and summary in output
+        assert "private prompt" not in output and "TEST-TOKEN" not in output
+        if status == 200:
+            assert "| access |" not in output
+        else:
+            assert response.headers["retry-after"] == str(delay)
+
     async def test_generic_proxy_retries_then_succeeds(self, retry_client, upstream):
         client, sleeps = retry_client
         _, captured, responses_map = upstream
@@ -4845,8 +4919,8 @@ class TestCli:
         assert cfg["responses_mode"] == "auto"
         assert cfg["anthropic_mode"] == "translate"
         assert cfg["token_field"] is None
-        assert cfg["retry_429"] == 2
-        assert cfg["retry_max_wait"] == 30
+        assert cfg["retry_429"] == 5
+        assert cfg["retry_max_wait"] == 120
         assert cfg["base"].endswith("/gcr/shared/openai")
 
     def test_modes_and_token_field(self, monkeypatch):
@@ -4894,6 +4968,112 @@ class TestCli:
 # --- Access log -----------------------------------------------------------
 
 
+class TestRuntimeLogging:
+    @pytest.mark.parametrize(
+        "translator", [ResponsesStreamTranslator, AnthropicStreamTranslator]
+    )
+    async def test_stream_error_events_are_logged(self, translator):
+        stream = io.StringIO()
+        token = openai_proxy._active_logger.set(openai_proxy.make_logger(stream=stream))
+        upstream = httpx.Response(
+            200,
+            stream=httpx.ByteStream(
+                b'data: {"error":{"message":"stream rejected"}}\n\n'
+            ),
+        )
+        try:
+            frames = [
+                frame
+                async for frame in openai_proxy._relay_translated_stream(
+                    upstream, translator({"model": "m"})
+                )
+            ]
+        finally:
+            openai_proxy._active_logger.reset(token)
+        assert b"stream rejected" in b"".join(frames)
+        assert "ERROR" in stream.getvalue() and "stream rejected" in stream.getvalue()
+        assert upstream.is_closed
+
+    def test_level_filter_and_stdlib_exception_bridge(self):
+        stream = io.StringIO()
+        log = openai_proxy.make_logger(stream=stream, level="warning", utc_offset=-5)
+        log.info("hidden")
+        log.warning("retry visible")
+        try:
+            raise RuntimeError("upstream unavailable")
+        except RuntimeError:
+            import sys
+
+            record = logging.LogRecord(
+                "uvicorn.error",
+                logging.ERROR,
+                __file__,
+                1,
+                "connection %s",
+                ("failed",),
+                sys.exc_info(),
+            )
+            openai_proxy.InterceptHandler(log).emit(record)
+        output = stream.getvalue()
+        assert "hidden" not in output
+        assert "-0500 | WARNING" in output
+        assert "| ERROR" in output and "uvicorn.error | connection failed" in output
+        assert "RuntimeError: upstream unavailable" in output
+        assert "\x1b[" not in output
+
+    def test_terminal_gets_color(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        stream = Terminal()
+        openai_proxy.make_logger(stream=stream).warning("retry")
+        assert "\x1b[" in stream.getvalue()
+
+    async def test_error_details_survive_disabled_access_log(self):
+        _, cfg = _build_for("http://upstream")
+        cfg.update(access_log=False, log_level="error")
+        stream = io.StringIO()
+
+        async def broken_token():
+            raise RuntimeError("credential expired")
+
+        app = build_app(cfg, token_provider=broken_token, log_stream=stream)
+        async with (
+            LifespanManager(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as client,
+        ):
+            response = await client.post("/v1/embeddings", json={"model": "embed"})
+        assert response.status_code == 500
+        assert "ERROR" in stream.getvalue()
+        assert "credential expired" in stream.getvalue()
+
+    async def test_concurrent_apps_keep_separate_log_sinks(self):
+        streams = [io.StringIO(), io.StringIO()]
+        ready = asyncio.Event()
+        calls = []
+
+        async def handler(scope, receive, send):
+            calls.append(scope["path"])
+            if len(calls) == 2:
+                ready.set()
+            await ready.wait()
+            openai_proxy.get_logger().warning("isolated retry")
+
+        apps = [AccessLog(handler, tz=log_timezone(8), stream=s) for s in streams]
+        await asyncio.gather(
+            *[
+                app({"type": "http", "method": "GET", "path": f"/app{i}"}, None, None)
+                for i, app in enumerate(apps)
+            ]
+        )
+        for i, stream in enumerate(streams):
+            assert f"GET /app{i} | isolated retry" in stream.getvalue()
+            assert f"/app{1 - i}" not in stream.getvalue()
+
+
 class TestLogTimezone:
     """Timestamps are read by a person, usually not in the server's zone."""
 
@@ -4916,17 +5096,18 @@ class TestLogTimezone:
         assert stamped.hour == 20
 
     def test_the_offset_shows_in_a_formatted_line(self):
+        stream = io.StringIO()
+        log = openai_proxy.make_logger(stream=stream, utc_offset=8)
         line = format_access_line(
-            when=datetime(2026, 5, 4, 3, 2, 1, tzinfo=log_timezone(8)),
             ip="1.2.3.4",
             port="5",
             method="GET",
             path="/x",
-            model="m",
             status=200,
             duration=0.0,
         )
-        assert line.startswith("2026-05-04 03:02:01 +0800 ")
+        log.bind(when=datetime(2026, 5, 4, 3, 2, 1, tzinfo=log_timezone(8))).info(line)
+        assert stream.getvalue().startswith("2026-05-04 03:02:01 +0800 | INFO")
 
 
 class TestLogClient:
@@ -5070,7 +5251,7 @@ class TestAccessLogMiddleware:
         line = stream.getvalue().strip()
         assert "2026-03-04 05:06:07 +0800" in line
         assert "203.0.113.7:51515" in line
-        assert "model=gpt-4o" in line
+        assert "| gpt-4o |" in line
         assert "status=200" in line
         assert "POST /v1/chat/completions" in line
 
@@ -5135,7 +5316,7 @@ class TestAccessLogMiddleware:
             receive,
             lambda message: asyncio.sleep(0),
         )
-        assert "model=split" in stream.getvalue()
+        assert "| split |" in stream.getvalue()
 
     async def test_a_huge_body_is_not_buffered_whole(self, monkeypatch):
         monkeypatch.setattr(openai_proxy, "MAX_LOG_BODY_SNIFF", 16)
@@ -5146,17 +5327,18 @@ class TestAccessLogMiddleware:
     async def test_the_model_comes_from_the_query_when_absent_from_the_body(self):
         app, stream = self._app()
         await self._get(app, query_string=b"model=o3-mini", _body=b"")
-        assert "model=o3-mini" in stream.getvalue()
+        assert "| o3-mini |" in stream.getvalue()
 
-    async def test_a_request_without_a_model_logs_a_dash(self):
+    async def test_a_request_without_a_model_omits_the_model_column(self):
         app, stream = self._app()
         await self._get(app, path="/health", _body=b"")
-        assert "model=-" in stream.getvalue()
+        assert "model=" not in stream.getvalue()
+        assert "| - |" not in stream.getvalue()
 
     async def test_the_default_deployment_is_used_when_nothing_says_otherwise(self):
         app, stream = self._app(default_model="gpt-4o-mini")
         await self._get(app, _body=b"")
-        assert "model=gpt-4o-mini" in stream.getvalue()
+        assert "| gpt-4o-mini |" in stream.getvalue()
 
     async def test_an_unknown_peer_logs_dashes(self):
         app, stream = self._app()
@@ -5193,16 +5375,24 @@ class TestAccessLogMiddleware:
 
     async def test_a_websocket_is_logged_once_closed(self):
         async def ws(scope, receive, send):
+            openai_proxy.get_logger().warning("handshake retry")
             return
 
         app, stream = self._app(ws)
         await app(
-            {"type": "websocket", "path": "/v1/realtime", "client": ("9.9.9.9", 7)},
+            {
+                "type": "websocket",
+                "path": "/v1/realtime",
+                "client": ("9.9.9.9", 7),
+                "query_string": b"model=gpt-realtime",
+            },
             None,
             None,
         )
         line = stream.getvalue()
         assert "WS /v1/realtime" in line and "9.9.9.9:7" in line
+        assert "WS /v1/realtime | gpt-realtime | handshake retry" in line
+        assert "| access | gpt-realtime |" in line
 
     async def test_a_closed_stream_does_not_break_the_request(self):
         stream = io.StringIO()
@@ -5217,6 +5407,114 @@ class TestAccessLogMiddleware:
 
 
 class TestAccessLogWiring:
+    @pytest.mark.parametrize("model_first", [True, False])
+    @pytest.mark.parametrize(
+        "path,mode",
+        [
+            ("/v1/chat/completions", "translate"),
+            ("/v1/responses", "translate"),
+            ("/v1/responses", "auto"),
+            ("/v1/messages", "translate"),
+        ],
+    )
+    async def test_large_requests_share_the_routed_model_with_retry_logs(
+        self, upstream, path, mode, model_first
+    ):
+        upstream_url, _, responses_map = upstream
+        stream = io.StringIO()
+        handler, _ = _sequence_replies(
+            _error_reply(
+                429, {"error": {"message": "busy"}}, headers={"Retry-After": "0"}
+            ),
+            _json_reply(CHAT_OK),
+        )
+        responses_map["/openai/deployments/gpt-4o/chat/completions"] = handler
+        responses_map["/openai/models"] = _json_reply({"data": []})
+        app, _ = _build_for(
+            upstream_url,
+            responses_mode=mode,
+            retry_429=1,
+            default_dep="fallback-must-not-win",
+            log_stream=stream,
+        )
+        prompt = "private-long-prompt " * 5000
+        fields = (
+            {"input": prompt}
+            if path.endswith("responses")
+            else {
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 8,
+            }
+        )
+        fields["metadata"] = {"model": "nested-must-not-log"}
+        body = (
+            {"model": "gpt-4o", **fields}
+            if model_first
+            else {**fields, "model": "gpt-4o"}
+        )
+        assert len(json.dumps(body)) > openai_proxy.MAX_LOG_BODY_SNIFF
+        async with (
+            LifespanManager(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as client,
+        ):
+            response = await client.post(path, json=body)
+        assert response.status_code == 200
+        output = stream.getvalue()
+        assert "| gpt-4o | HTTP 429 | retry 1/1" in output
+        assert "| access | gpt-4o |" in output
+        assert "fallback-must-not-win" not in output
+        assert (
+            "nested-must-not-log" not in output and "private-long-prompt" not in output
+        )
+        assert "model=" not in output
+
+    @pytest.mark.parametrize("multipart", [True, False])
+    async def test_form_model_after_large_content_is_logged(self, upstream, multipart):
+        upstream_url, _, responses_map = upstream
+        responses_map["/openai/deployments/whisper_001/audio/transcriptions"] = (
+            _json_reply({"text": "ok"})
+        )
+        stream = io.StringIO()
+        app, _ = _build_for(upstream_url, log_stream=stream)
+        padding = "private-file-data" * 5000
+        kwargs = (
+            {
+                "files": [
+                    ("file", ("a.wav", padding.encode(), "audio/wav")),
+                    ("model", (None, "whisper_001")),
+                ]
+            }
+            if multipart
+            else {"data": {"padding": padding, "model": "whisper_001"}}
+        )
+        async with (
+            LifespanManager(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as client,
+        ):
+            response = await client.post("/v1/audio/transcriptions", **kwargs)
+        assert response.status_code == 200
+        assert "| access | whisper_001 |" in stream.getvalue()
+        assert "private-file-data" not in stream.getvalue()
+
+    async def test_metadata_endpoints_do_not_inherit_the_default_model(self, upstream):
+        upstream_url, _, _ = upstream
+        stream = io.StringIO()
+        app, _ = _build_for(upstream_url, default_dep="gpt-4o", log_stream=stream)
+        async with (
+            LifespanManager(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url="http://test"
+            ) as client,
+        ):
+            await client.get("/health")
+            await client.get("/status")
+        assert "gpt-4o" not in stream.getvalue()
+        assert "model=" not in stream.getvalue()
+
     async def test_enabled_by_default(self, upstream):
         upstream_url, _, _ = upstream
         stream = io.StringIO()
@@ -5308,7 +5606,7 @@ class TestAccessLogKeepsSecretsOut:
     async def test_a_query_string_api_key_is_not_logged(self):
         out = await self._log_one(query_string=b"api-key=sk-supersecret123&model=m")
         assert "sk-supersecret123" not in out
-        assert "model=m" in out
+        assert "| m |" in out
 
     async def test_an_authorization_header_is_not_logged(self):
         out = await self._log_one(
@@ -5323,7 +5621,7 @@ class TestAccessLogKeepsSecretsOut:
         ).encode()
         out = await self._log_one(_body=body)
         assert "my private text" not in out
-        assert "model=m" in out
+        assert "| m |" in out
 
     async def test_an_api_key_in_the_body_is_not_logged(self):
         body = json.dumps({"model": "m", "api_key": "sk-leak"}).encode()

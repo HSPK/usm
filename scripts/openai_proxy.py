@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import re
 import sys
@@ -28,6 +29,8 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email import policy
@@ -40,6 +43,7 @@ import click
 import httpx
 import uvicorn
 import websockets
+from loguru import logger as _loguru_logger
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.middleware.cors import CORSMiddleware
@@ -93,8 +97,8 @@ NATIVE_V1 = ("/audio/speech", "/images/edits", "/videos")
 MAX_MULTIPART_HEADER = 64 * 1024
 MAX_MODEL_LENGTH = 1024
 MAX_VIDEO_MODELS = 1024
-DEFAULT_429_RETRIES = 2
-DEFAULT_429_MAX_WAIT = 30.0
+DEFAULT_429_RETRIES = 5
+DEFAULT_429_MAX_WAIT = 120.0
 MODEL_CAPABILITY_TTL = 300.0
 
 #: Access-log timestamps default to China Standard Time rather than UTC,
@@ -107,6 +111,97 @@ MAX_LOG_BODY_SNIFF = 64 * 1024
 
 AsyncTokenProvider = Callable[[], Awaitable[str]]
 AsyncSleeper = Callable[[float], Awaitable[None]]
+
+
+# Replace Loguru's default stderr handler before copying: streams cannot be
+# deep-copied. Each app then owns its sinks and async request context.
+_loguru_logger.remove()
+_logger_template = deepcopy(_loguru_logger)
+
+
+def make_logger(*, stream=None, level="INFO", utc_offset=DEFAULT_LOG_UTC_OFFSET):
+    log = deepcopy(_logger_template)
+    tz = timezone(timedelta(hours=utc_offset))
+
+    def log_format(record):
+        when = record["extra"].get("when", record["time"])
+        record["extra"]["stamp"] = when.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %z")
+        model = record["extra"].get("model")
+        model_column = "<magenta>{extra[model]}</magenta> | " if model else ""
+        return (
+            "<green>{extra[stamp]}</green> | <level>{level: <8}</level> | "
+            "<cyan>{extra[context]}</cyan> | "
+            + model_column
+            + "<level>{message}</level>\n{exception}"
+        )
+
+    def sink(message):
+        target = stream if stream is not None else sys.stderr
+        try:
+            target.write(message)
+            target.flush()
+        except (OSError, ValueError):
+            pass  # A closed log stream must not break a request.
+
+    target = stream if stream is not None else sys.stderr
+    try:
+        colorize = getattr(target, "isatty", lambda: False)()
+    except (OSError, ValueError):
+        colorize = False
+    log.add(
+        sink,
+        level=level.upper(),
+        format=log_format,
+        colorize=colorize,
+        backtrace=False,
+        diagnose=False,
+    )
+    return log.bind(context="proxy", model="")
+
+
+_active_logger: ContextVar[Any] = ContextVar("proxy_logger", default=make_logger())
+
+
+def get_logger():
+    return _active_logger.get()
+
+
+class InterceptHandler(logging.Handler):
+    """Render uvicorn and dependency logs through the same Loguru sink."""
+
+    def __init__(self, log):
+        super().__init__()
+        self.log = log
+
+    def emit(self, record):
+        try:
+            level = self.log.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+        self.log.bind(context=record.name).opt(exception=record.exc_info).log(
+            level, "{}", record.getMessage()
+        )
+
+
+def log_text(value: Any, limit: int = 500) -> str:
+    """Keep untrusted error/model text bounded and on one terminal line."""
+    text = str(value)
+    text = re.sub(r"(?i)(bearer\s+)\S+", r"\1[redacted]", text)
+    text = re.sub(r"\bsk-[\w-]+", "[redacted]", text)
+    text = re.sub(r"(?i)((?:api[-_]key|access_token)=)[^&\s]+", r"\1[redacted]", text)
+    text = "".join(c if c.isprintable() else " " for c in text)
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def error_summary(body: bytes) -> str:
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return log_text(body.decode(errors="replace")) or "no error details"
+    error = payload.get("error", payload) if isinstance(payload, dict) else payload
+    if isinstance(error, dict):
+        return log_text(error.get("message") or error.get("code") or "no error details")
+    return log_text(error) if isinstance(error, str) else "no error details"
 
 
 # Pure helpers (unit-tested) -----------------------------------------------
@@ -412,8 +507,8 @@ def make_token_provider() -> AsyncTokenProvider:
             get_bearer_token_provider,
         )
     except ImportError:
-        click.echo(
-            "Missing 'azure-identity'. Install: pip install azure-identity", err=True
+        get_logger().error(
+            "Missing 'azure-identity'. Install: pip install azure-identity"
         )
         sys.exit(2)
     sync_provider = get_bearer_token_provider(
@@ -2209,6 +2304,7 @@ async def proxy(request: Request) -> Response:
         return _json_error(401, "invalid_api_key", "Missing or invalid API key.")
 
     body_obj = parse_body_metadata(raw, request.headers.get("content-type", ""))
+    set_log_model(request.scope, metadata_model(body_obj))
 
     path_qs = request.url.path + (
         ("?" + request.url.query) if request.url.query else ""
@@ -2229,6 +2325,7 @@ async def proxy(request: Request) -> Response:
         path_qs = _with_query_model(path_qs, video_model)
     if video_id and video_model:
         _remember_video_model(state, video_id, video_model)
+        set_log_model(request.scope, video_model)
 
     url = None
     if cfg.get("responses_mode", "auto") in ("auto", "passthrough"):
@@ -2365,12 +2462,27 @@ async def _wait_for_rate_limit(
     )
     delay += min(1.0, delay * 0.1) * state.retry_random()
     max_wait = max(0.0, float(cfg.get("retry_max_wait", DEFAULT_429_MAX_WAIT)))
+    retries = cfg.get("retry_429", DEFAULT_429_RETRIES)
     if waited + delay > max_wait:
+        get_logger().warning(
+            "HTTP 429 | retry {}/{} stopped: wait budget exceeded | "
+            "next_wait={:.3g}s waited={:.3g}/{:g}s | {}",
+            retry_number,
+            retries,
+            delay,
+            waited,
+            max_wait,
+            error_summary(body),
+        )
         return None
-    click.echo(
-        f"upstream returned 429; retrying in {delay:.3g}s "
-        f"({retry_number}/{cfg.get('retry_429', DEFAULT_429_RETRIES)})",
-        err=True,
+    get_logger().warning(
+        "HTTP 429 | retry {}/{} in {:.3g}s | waited={:.3g}/{:g}s | {}",
+        retry_number,
+        retries,
+        delay,
+        waited,
+        max_wait,
+        error_summary(body),
     )
     await state.retry_sleep(delay)
     return waited + delay
@@ -2394,8 +2506,34 @@ async def _send_http_with_retry(
             content=content,
             headers=headers,
         )
-        response = await state.client.send(request, stream=True)
-        if response.status_code != 429 or attempt >= retries:
+        try:
+            response = await state.client.send(request, stream=True)
+        except httpx.HTTPError as exc:
+            get_logger().error(
+                "Upstream {} {} failed: {}: {}",
+                method,
+                log_text(request.url.path),
+                type(exc).__name__,
+                log_text(exc),
+            )
+            raise
+        if response.status_code != 429:
+            if attempt and response.status_code < 400:
+                get_logger().info(
+                    "Recovered from HTTP 429 | retries={} waited={:.3g}s status={}",
+                    attempt,
+                    waited,
+                    response.status_code,
+                )
+            return response
+
+        if attempt >= retries:
+            get_logger().warning(
+                "HTTP 429 | retries exhausted ({}/{}) | waited={:.3g}s",
+                attempt,
+                retries,
+                waited,
+            )
             return response
 
         body = await _drain(response)
@@ -2466,29 +2604,28 @@ async def _model_supports_responses(state: Any, model: str) -> bool:
             )
             body = await _drain(upstream)
         except (httpx.HTTPError, OSError) as exc:
-            click.echo(
-                f"model capability refresh failed; using translate: {exc}", err=True
+            get_logger().warning(
+                "Model capability refresh failed; using translate: {}", log_text(exc)
             )
             return False
         except Exception as exc:  # noqa: BLE001
-            click.echo(
-                f"model capability refresh failed; using translate: {exc}", err=True
+            get_logger().warning(
+                "Model capability refresh failed; using translate: {}", log_text(exc)
             )
             return False
 
         if upstream.status_code >= 400:
-            click.echo(
-                f"model capability refresh returned HTTP {upstream.status_code}; "
-                "using translate",
-                err=True,
+            get_logger().warning(
+                "Model capability refresh returned HTTP {}; using translate | {}",
+                upstream.status_code,
+                error_summary(body),
             )
             return False
         try:
             payload = json.loads(body)
         except (UnicodeDecodeError, json.JSONDecodeError):
-            click.echo(
-                "model capability refresh returned invalid JSON; using translate",
-                err=True,
+            get_logger().warning(
+                "Model capability refresh returned invalid JSON; using translate",
             )
             return False
 
@@ -2561,7 +2698,12 @@ async def _call_chat_with_retry(
                     400, error_body, "application/json", failure_headers
                 )
             payload, note = retry
-            click.echo(f"retrying chat completion with {note}", err=True)
+            get_logger().warning(
+                "HTTP 400 | parameter retry {}/{} | {}",
+                attempt + 1,
+                MAX_PARAM_RETRIES - 1,
+                log_text(note),
+            )
             continue
         if upstream.status_code >= 400:
             failure_headers = _response_headers(upstream)
@@ -2584,10 +2726,18 @@ async def _relay_translated_stream(upstream: httpx.Response, translator: Any):
             yield frame
         async for line in upstream.aiter_lines():
             for frame in translator.feed_line(line):
+                if frame.startswith(b"event: error\n"):
+                    get_logger().error(
+                        "Upstream stream error: {}",
+                        error_summary(frame.split(b"data: ", 1)[-1].strip()),
+                    )
                 yield frame
         for frame in translator.finish():
             yield frame
     except httpx.HTTPError as exc:
+        get_logger().error(
+            "Upstream stream failed: {}: {}", type(exc).__name__, log_text(exc)
+        )
         for frame in translator.fail(f"Upstream stream error: {exc}"):
             yield frame
     finally:
@@ -2623,6 +2773,7 @@ async def responses_auto(request: Request) -> Response:
         return await responses(request)
     model = body.get("model") if isinstance(body, dict) else None
     model = model if isinstance(model, str) and model else cfg["default_dep"]
+    set_log_model(request.scope, model)
     if isinstance(model, str) and await _model_supports_responses(
         request.app.state, model
     ):
@@ -2646,6 +2797,7 @@ async def responses(request: Request) -> Response:
             400, "invalid_request_error", "Request body must be valid JSON."
         )
 
+    set_log_model(request.scope, metadata_model(body))
     try:
         plan = build_chat_request(
             body,
@@ -2764,6 +2916,7 @@ async def _anthropic_prepare(
         body = json.loads(raw) if raw else None
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None, None, _anthropic_error(400, "Request body must be valid JSON.")
+    set_log_model(request.scope, metadata_model(body))
     try:
         plan = build_chat_request_from_messages(
             body,
@@ -2892,6 +3045,9 @@ async def anthropic_models(request: Request) -> Response:
 async def _close_websocket_error(
     websocket: WebSocket, code: str, message: str, *, close_code: int = 1011
 ) -> None:
+    get_logger().error(
+        "WebSocket {} | close={} | {}", code, close_code, log_text(message)
+    )
     await websocket.accept()
     await websocket.send_json(
         {
@@ -2958,12 +3114,25 @@ async def realtime_proxy(websocket: WebSocket) -> None:
                 close_timeout=5,
                 max_size=None,
             )
+            if attempt:
+                get_logger().info(
+                    "WebSocket recovered from HTTP 429 | retries={} waited={:.3g}s",
+                    attempt,
+                    waited,
+                )
             break
         except InvalidStatus as exc:
             status = exc.response.status_code
             body = exc.response.body or b""
             if isinstance(body, str):
                 body = body.encode()
+            if status == 429 and attempt >= retries:
+                get_logger().warning(
+                    "WebSocket HTTP 429 | retries exhausted ({}/{}) | waited={:.3g}s",
+                    attempt,
+                    retries,
+                    waited,
+                )
             if status == 429 and attempt < retries:
                 new_waited = await _wait_for_rate_limit(
                     state,
@@ -3030,7 +3199,14 @@ async def realtime_proxy(websocket: WebSocket) -> None:
         _, pending = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)
+        results = await asyncio.gather(*pumps, return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                get_logger().error(
+                    "WebSocket relay failed: {}: {}",
+                    type(result).__name__,
+                    log_text(result),
+                )
     finally:
         await upstream.close()
         try:
@@ -3066,23 +3242,43 @@ def log_client(scope: dict) -> tuple[str, str]:
     return str(host), ("-" if port in (None, "") else str(port))
 
 
-def log_model(body: bytes, query_string: bytes, default: str | None = None) -> str:
+def metadata_model(payload: Any) -> str | None:
+    if isinstance(payload, dict):
+        for key in ("model", "deployment"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:MAX_MODEL_LENGTH]
+    return None
+
+
+def set_log_model(scope: dict, model: Any) -> None:
+    """Share the parsed routing model with retry logs and the final access line.
+
+    Handlers already parse the full request for routing. Reuse that result so
+    logging does not depend on model position or keep a second large buffer.
+    """
+    if isinstance(model, str) and model.strip() and model != "-":
+        model = log_text(model.strip()[:MAX_MODEL_LENGTH])
+        scope["usm.log_model"] = model
+        _active_logger.set(get_logger().bind(model=model))
+
+
+def log_model(
+    body: bytes,
+    query_string: bytes,
+    default: str | None = None,
+    *,
+    content_type: str = "",
+) -> str:
     """Best-effort model name for one request.
 
     The body is authoritative and is where every chat/responses/messages call
     puts it; a few endpoints pass it in the query instead. Anything
     unparseable simply has no model, which is not worth a log warning.
     """
-    if body:
-        try:
-            payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):
-            payload = None
-        if isinstance(payload, dict):
-            for key in ("model", "deployment"):
-                value = payload.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()[:MAX_MODEL_LENGTH]
+    model = metadata_model(parse_body_metadata(body, content_type))
+    if model:
+        return model
     if query_string:
         try:
             query = urllib.parse.parse_qs(query_string.decode("utf-8", "replace"))
@@ -3097,29 +3293,25 @@ def log_model(body: bytes, query_string: bytes, default: str | None = None) -> s
 
 def format_access_line(
     *,
-    when: datetime,
     ip: str,
     port: str,
     method: str,
     path: str,
-    model: str,
     status: int | str,
     duration: float,
 ) -> str:
     """One greppable line per request, fields in a stable order."""
-    stamp = when.strftime("%Y-%m-%d %H:%M:%S %z")
     return (
-        f"{stamp} {ip}:{port} {method} {path} model={model} "
+        f"{log_text(ip)}:{port} {method} {log_text(path)} "
         f"status={status} {duration * 1000:.0f}ms"
     )
 
 
 class AccessLog:
-    """ASGI middleware logging time, peer, model and outcome per request.
+    """Observe ASGI traffic and provide an isolated logger to each request.
 
-    Written as raw ASGI rather than BaseHTTPMiddleware so that streaming
-    responses are untouched: the body is *observed* on its way past, never
-    consumed, and only the first MAX_LOG_BODY_SNIFF bytes are held.
+    Successful streams are never buffered. Only a bounded prefix of request
+    metadata and failing response bodies is inspected for diagnostics.
     """
 
     def __init__(
@@ -3131,47 +3323,67 @@ class AccessLog:
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[timezone], datetime] | None = None,
         default_model: str | None = None,
+        log=None,
+        enabled: bool = True,
     ) -> None:
         self.app = app
         self.tz = tz
-        self.stream = stream
         self.clock = clock
         self.now = now or (lambda tz: datetime.now(tz))
         self.default_model = default_model
-
-    def _write(self, line: str) -> None:
-        stream = self.stream if self.stream is not None else sys.stderr
-        try:
-            print(line, file=stream, flush=True)
-        except (OSError, ValueError):  # pragma: no cover - closed stream
-            pass
+        self.enabled = enabled
+        self.log = (
+            log
+            if log is not None
+            else make_logger(
+                stream=stream, utc_offset=tz.utcoffset(None).total_seconds() / 3600
+            )
+        )
 
     async def __call__(self, scope, receive, send):
+        context = "proxy"
+        if scope["type"] in ("http", "websocket"):
+            method = "WS" if scope["type"] == "websocket" else scope.get("method", "-")
+            context = f"{method} {log_text(scope.get('path', '-'))}"
+        token = _active_logger.set(self.log.bind(context=context))
+        try:
+            if scope["type"] in ("http", "websocket"):
+                set_log_model(
+                    scope,
+                    log_model(
+                        b"", scope.get("query_string", b""), self._default(scope)
+                    ),
+                )
+            await self._call(scope, receive, send)
+        finally:
+            _active_logger.reset(token)
+
+    def _default(self, scope):
+        path = scope.get("path", "").rstrip("/")
+        if path in (
+            "/health",
+            "/status",
+            "/models",
+            "/v1/models",
+            "/anthropic/v1/models",
+        ):
+            return None
+        return self.default_model
+
+    async def _call(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
             return
 
         ip, port = log_client(scope)
-        path = scope.get("path", "-")
         started = self.clock()
-
-        if scope["type"] == "websocket":
-            await self.app(scope, receive, send)
-            self._write(
-                format_access_line(
-                    when=self.now(self.tz),
-                    ip=ip,
-                    port=port,
-                    method="WS",
-                    path=path,
-                    model="-",
-                    status="closed",
-                    duration=self.clock() - started,
-                )
-            )
-            return
-
         sniffed = bytearray()
+        error_body = bytearray()
+        status: int | str = "-"
+        is_ws = scope["type"] == "websocket"
+        content_type = (
+            dict(scope.get("headers", [])).get(b"content-type", b"").decode("latin-1")
+        )
 
         async def receive_logging():
             message = await receive()
@@ -3179,52 +3391,65 @@ class AccessLog:
                 room = MAX_LOG_BODY_SNIFF - len(sniffed)
                 if room > 0:
                     sniffed.extend(message.get("body", b"")[:room])
+                if not message.get("more_body"):
+                    model = log_model(
+                        bytes(sniffed),
+                        scope.get("query_string", b""),
+                        self._default(scope),
+                        content_type=content_type,
+                    )
+                    set_log_model(scope, model)
             return message
-
-        status: int | str = "-"
 
         async def send_logging(message):
             nonlocal status
             if message.get("type") == "http.response.start":
                 status = message.get("status", "-")
+            elif (
+                message.get("type") == "http.response.body"
+                and isinstance(status, int)
+                and status >= 400
+            ):
+                room = MAX_LOG_BODY_SNIFF - len(error_body)
+                if room > 0:
+                    error_body.extend(message.get("body", b"")[:room])
             await send(message)
+
+        def record(*, exception=False):
+            failed = exception or (isinstance(status, int) and status >= 400)
+            if not self.enabled and not failed:
+                return
+            level = (
+                "ERROR"
+                if exception or (isinstance(status, int) and status >= 500)
+                else ("WARNING" if failed else "INFO")
+            )
+            line = format_access_line(
+                ip=ip,
+                port=port,
+                method="WS" if is_ws else scope.get("method", "-"),
+                path=scope.get("path", "-"),
+                status=status,
+                duration=self.clock() - started,
+            )
+            if error_body:
+                line += " | " + error_summary(bytes(error_body))
+            self.log.bind(
+                context="access",
+                model=scope.get("usm.log_model", ""),
+                when=self.now(self.tz),
+            ).opt(exception=exception).log(level, "{}", line)
 
         try:
             await self.app(scope, receive_logging, send_logging)
         except Exception:
-            # Still record the request; the exception belongs to the caller.
-            self._write(
-                format_access_line(
-                    when=self.now(self.tz),
-                    ip=ip,
-                    port=port,
-                    method=scope.get("method", "-"),
-                    path=path,
-                    model=log_model(
-                        bytes(sniffed),
-                        scope.get("query_string", b""),
-                        self.default_model,
-                    ),
-                    status="error",
-                    duration=self.clock() - started,
-                )
-            )
+            status = "error"
+            record(exception=True)
             raise
-
-        self._write(
-            format_access_line(
-                when=self.now(self.tz),
-                ip=ip,
-                port=port,
-                method=scope.get("method", "-"),
-                path=path,
-                model=log_model(
-                    bytes(sniffed), scope.get("query_string", b""), self.default_model
-                ),
-                status=status,
-                duration=self.clock() - started,
-            )
-        )
+        else:
+            if is_ws:
+                status = "closed"
+            record()
 
 
 # App factory --------------------------------------------------------------
@@ -3239,12 +3464,23 @@ def build_app(
     retry_random: Callable[[], float] | None = None,
     retry_now: Callable[[], float] | None = None,
     log_stream=None,
+    log=None,
 ) -> ASGIApp:
     """Build the ASGI app.
 
     Test seams: pass *token_provider* and/or *client* to skip the real
     azure-identity wiring and outbound httpx.AsyncClient instantiation.
     """
+
+    log = (
+        log
+        if log is not None
+        else make_logger(
+            stream=log_stream,
+            level=cfg.get("log_level", "info"),
+            utc_offset=cfg.get("log_utc_offset", DEFAULT_LOG_UTC_OFFSET),
+        )
+    )
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -3268,10 +3504,10 @@ def build_app(
             try:
                 await app.state.token_provider()
             except Exception as exc:  # noqa: BLE001
-                click.echo(
-                    f"Failed to acquire Azure AD token: {exc}\n"
-                    f"Try: az login --scope {SCOPE}",
-                    err=True,
+                log.error(
+                    "Failed to acquire Azure AD token: {} | Try: az login --scope {}",
+                    log_text(exc),
+                    SCOPE,
                 )
                 raise SystemExit(2)
 
@@ -3340,16 +3576,14 @@ def build_app(
         allow_private_network=True,
         expose_headers=["Retry-After", "X-Request-ID"],
     )
-    if cfg.get("access_log", True):
-        # Wrapped rather than added via add_middleware so the log sees the
-        # raw ASGI events, including for the WebSocket routes.
-        app = AccessLog(
-            app,
-            tz=log_timezone(cfg.get("log_utc_offset", DEFAULT_LOG_UTC_OFFSET)),
-            stream=log_stream,
-            default_model=cfg.get("default_dep"),
-        )
-    return app
+    # Keep diagnostics and request context even when access lines are disabled.
+    return AccessLog(
+        app,
+        tz=log_timezone(cfg.get("log_utc_offset", DEFAULT_LOG_UTC_OFFSET)),
+        default_model=cfg.get("default_dep"),
+        log=log,
+        enabled=cfg.get("access_log", True),
+    )
 
 
 # CLI ----------------------------------------------------------------------
@@ -3443,10 +3677,10 @@ def build_app(
 )
 @click.option(
     "--log-tz",
-    type=float,
+    type=click.FloatRange(min=-24, max=24, min_open=True, max_open=True),
     default=DEFAULT_LOG_UTC_OFFSET,
     envvar="TRAPI_PROXY_LOG_TZ",
-    help="UTC offset in hours for access-log timestamps.",
+    help="UTC offset in hours for all log timestamps.",
 )
 @click.option(
     "--access-log/--no-access-log",
@@ -3489,28 +3723,43 @@ def cli(
         "retry_429": retry_429,
         "retry_max_wait": retry_max_wait,
         "access_log": access_log,
+        "log_level": log_level,
         "log_utc_offset": log_tz,
     }
     apis = ["/v1/chat/completions", f"/v1/responses ({responses_mode})"]
     if anthropic_mode == "translate":
         apis.append("/v1/messages")
-    click.echo(
-        f"TRAPI proxy on http://{host}:{port}\n"
-        f"  upstream:    {base}\n"
-        f"  api-version: {api_version}\n"
-        f"  endpoints:   /health, /status, /v1/*\n"
-        f"  apis:        {', '.join(apis)}\n"
-        f"  429 retries: {retry_429} (max wait {retry_max_wait:g}s)\n"
-        f"  access log:  {'on' if access_log else 'off'} (UTC{log_tz:+g})",
-        err=True,
+    log = make_logger(level=log_level, utc_offset=log_tz)
+    log.info("TRAPI proxy listening on http://{}:{}", host, port)
+    log.info("Upstream: {} | api-version={}", log_text(base), api_version)
+    log.info("APIs: {}", ", ".join(apis))
+    log.info(
+        "429 retries={} | wait budget={:g}s | access log={} | timezone=UTC{:+g}",
+        retry_429,
+        retry_max_wait,
+        "on" if access_log else "off",
+        log_tz,
     )
     uvicorn.run(
-        build_app(cfg),
+        build_app(cfg, log=log),
         host=host,
         port=port,
         log_level=log_level,
-        # Our own line carries the model and the peer port; uvicorn's would
-        # only duplicate the rest of it.
+        log_config={
+            "version": 1,
+            "disable_existing_loggers": False,
+            "handlers": {"loguru": {"()": lambda: InterceptHandler(log)}},
+            "root": {"handlers": ["loguru"], "level": "WARNING"},
+            "loggers": {
+                "uvicorn": {
+                    "handlers": ["loguru"],
+                    "level": log_level.upper(),
+                    "propagate": False,
+                },
+                "uvicorn.error": {"handlers": [], "propagate": True},
+                "uvicorn.access": {"handlers": [], "propagate": False},
+            },
+        },
         access_log=False,
     )
 
