@@ -673,6 +673,7 @@ def chat_usage(chat: Any) -> dict:
 # server-side state we never produced, so replaying them is a no-op.
 _IGNORED_INPUT_ITEMS = frozenset(
     {
+        "additional_tools",
         "reasoning",
         "item_reference",
         "web_search_call",
