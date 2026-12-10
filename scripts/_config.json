@@ -271,8 +271,8 @@
         "uvicorn>=0.30.0",
         "websockets>=14.0"
       ],
-      "version": "1.4.3",
-      "hash": "sha256:2369e72406bd6476d4ab8a098422ed345d2a365806b36e20d6188cc8bb56b8a3"
+      "version": "1.4.4",
+      "hash": "sha256:9ffce5f8adef9eb3beb497b283962a9c83bd8e3ddac2c9df454ca012b4aee076"
     },
     "port": {
       "description": "Show or free ports by killing the holder.",
